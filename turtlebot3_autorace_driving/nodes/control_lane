@@ -1,0 +1,385 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+import rospy
+import math
+from std_msgs.msg import Float64, Bool
+from geometry_msgs.msg import Twist
+
+
+class ControlLane():
+    def __init__(self):
+        self.pub_cmd_vel = rospy.Publisher('/control/cmd_vel', Twist, queue_size=1)
+
+        self.lastError = 0.0
+        self.last_lane_time = rospy.Time(0)
+        self.last_angular_cmd = 0.0
+        self.perpendicular_straight_until = rospy.Time(0)
+        self.final_turn_left_until = rospy.Time(0)
+        self.final_turn_cooldown_until = rospy.Time(0)
+        self.final_turn_armed_until = rospy.Time(0)
+        self.lane_ignore_until = rospy.Time(0)
+        self.perpendicular_cooldown_until = rospy.Time(0)
+        self.parallel_dashed_watch_until = rospy.Time(0)
+        self.parallel_dashed_forward_until = rospy.Time(0)
+        self.parallel_dashed_cooldown_until = rospy.Time(0)
+        self.was_turning = False
+        self.turn_distance_check_done = False
+        self.lost_lane_count = 0
+        self.red_stop_active = False
+        self.red_stop_pending = False
+        self.red_stop_approach_until = rospy.Time(0)
+        self.red_stop_hold_until = rospy.Time(0)
+
+        # Tuned for physical track reliability first. Increase max_vel only after
+        # lane detection is stable in RViz/rqt_image_view.
+        self.SPEED_HARD_CAP = rospy.get_param("~speed_hard_cap", 0.220)
+        self.MAX_VEL = min(rospy.get_param("~max_vel", 0.220), self.SPEED_HARD_CAP)
+        self.ANG_CLAMP = rospy.get_param("~ang_clamp", 2.50)
+        self.MIN_ANG_VEL = rospy.get_param("~min_ang_vel", 0.45)
+        self.MIN_TURN_ERROR = rospy.get_param("~min_turn_error", 85.0)
+        self.TURN_SLOW_ERROR = rospy.get_param("~turn_slow_error", 45.0)
+        self.PRE_TURN_SLOW_ERROR = rospy.get_param("~pre_turn_slow_error", 25.0)
+        self.PRE_TURN_MAX_VEL = rospy.get_param("~pre_turn_max_vel", 0.120)
+        self.LANE_PUSH_ERROR = rospy.get_param("~lane_push_error", 170.0)
+        self.LANE_PUSH_MIN_ANG_VEL = rospy.get_param("~lane_push_min_ang_vel", 0.75)
+        self.CENTER_DEADBAND = rospy.get_param("~center_deadband", 32.0)
+        self.D_ERROR_CLAMP = rospy.get_param("~d_error_clamp", 120.0)
+        self.LANE_CENTER = rospy.get_param("~lane_center", 500.0)
+        self.Kp = rospy.get_param("~kp", 0.0048)
+        self.Kd = rospy.get_param("~kd", 0.00115)
+        self.Kcurve = rospy.get_param("~kcurve", 0.300)
+        self.ANG_SMOOTH = rospy.get_param("~ang_smooth", 0.55)
+        self.LOST_TIMEOUT = rospy.Duration(rospy.get_param("~lost_timeout", 0.6))
+        self.SEARCH_LIN_VEL = rospy.get_param("~search_lin_vel", 0.100)
+        self.LOST_FAST_AFTER_COUNT = int(rospy.get_param("~lost_fast_after_count", 3))
+        self.FINAL_TURN_ARM_TIME = rospy.Duration(rospy.get_param("~final_turn_arm_time", 6.0))
+        self.FINAL_TURN_LEFT_TIME = rospy.Duration(rospy.get_param("~final_turn_left_time", 0.53))
+        self.FINAL_TURN_LEFT_ANG_VEL = rospy.get_param("~final_turn_left_ang_vel", 2.40)
+        self.FINAL_TURN_LEFT_LIN_VEL = rospy.get_param("~final_turn_left_lin_vel", 0.0)
+        self.FINAL_TURN_COOLDOWN = rospy.Duration(rospy.get_param("~final_turn_cooldown", 4.0))
+        self.USE_PERPENDICULAR_OVERRIDE = rospy.get_param("~use_perpendicular_override", False)
+        legacy_hold_time = rospy.get_param("~perpendicular_hold_time", 0.8)
+        self.PERPENDICULAR_STRAIGHT_TIME = rospy.Duration(
+            rospy.get_param("~perpendicular_straight_time", legacy_hold_time))
+        self.LANE_IGNORE_TIME = rospy.Duration(rospy.get_param("~lane_ignore_time", 5.0))
+        self.PERPENDICULAR_COOLDOWN = rospy.Duration(rospy.get_param("~perpendicular_cooldown", 4.0))
+        self.IGNORE_STRAIGHT_VEL = rospy.get_param("~ignore_straight_vel", 0.220)
+        self.PARALLEL_DASHED_WATCH_TIME = rospy.Duration(
+            rospy.get_param("~parallel_dashed_watch_time", 10.0))
+        self.PARALLEL_DASHED_FORWARD_TIME = rospy.Duration(
+            rospy.get_param("~parallel_dashed_forward_time", 15.0))
+        self.PARALLEL_DASHED_COOLDOWN = rospy.Duration(
+            rospy.get_param("~parallel_dashed_cooldown", 8.0))
+        self.RED_STOP_APPROACH_TIME = rospy.Duration(rospy.get_param("~red_stop_approach_time", 1.0))
+        self.RED_STOP_LATCH = rospy.get_param("~red_stop_latch", True)
+        self.RED_STOP_HOLD_TIME = rospy.Duration(rospy.get_param("~red_stop_hold_time", 6.0))
+
+        self.sub_lane = rospy.Subscriber('/control/lane', Float64, self.cbFollowLane, queue_size=1)
+        self.sub_perpendicular_lane = rospy.Subscriber(
+            '/control/perpendicular_lane', Bool, self.cbPerpendicularLane, queue_size=1)
+        self.sub_final_turn_lane = rospy.Subscriber(
+            '/control/final_turn_lane', Bool, self.cbFinalTurnLane, queue_size=1)
+        self.sub_parallel_dashed_white_lane = rospy.Subscriber(
+            '/control/parallel_dashed_white_lane', Bool, self.cbParallelDashedWhiteLane, queue_size=1)
+        self.sub_red_stop = rospy.Subscriber('/control/red_stop', Bool, self.cbRedStop, queue_size=1)
+        self.sub_max_vel = rospy.Subscriber('/control/max_vel', Float64, self.cbGetMaxVel, queue_size=1)
+
+        rospy.on_shutdown(self.fnShutDown)
+        self.timer = rospy.Timer(rospy.Duration(0.1), self.cbControlTimer)
+
+    def cbGetMaxVel(self, max_vel_msg):
+        self.MAX_VEL = min(max_vel_msg.data, self.SPEED_HARD_CAP)
+
+    def cbRedStop(self, red_stop_msg):
+        if not red_stop_msg.data:
+            return
+
+        now = rospy.Time.now()
+        if self.red_stop_active or self.red_stop_pending or now < self.red_stop_hold_until:
+            return
+
+        self.red_stop_pending = True
+        self.red_stop_approach_until = now + self.RED_STOP_APPROACH_TIME
+        rospy.logwarn(
+            "Red rectangle detected; driving %.1fs closer before stopping",
+            self.RED_STOP_APPROACH_TIME.to_sec())
+
+    def update_red_stop_state(self, now):
+        if not self.red_stop_pending:
+            return
+        if now < self.red_stop_approach_until:
+            return
+
+        self.red_stop_pending = False
+        if self.RED_STOP_LATCH:
+            self.red_stop_active = True
+        else:
+            self.red_stop_hold_until = now + self.RED_STOP_HOLD_TIME
+
+        rospy.logwarn("Red rectangle approach finished; stopping robot")
+
+    def is_red_stop_active(self, now):
+        self.update_red_stop_state(now)
+        return self.red_stop_active or now < self.red_stop_hold_until
+
+    def publish_stop(self):
+        self.lastError = 0.0
+        self.last_angular_cmd = 0.0
+        self.pub_cmd_vel.publish(Twist())
+
+    def cbPerpendicularLane(self, perpendicular_lane_msg):
+        if not self.USE_PERPENDICULAR_OVERRIDE:
+            return
+        if not perpendicular_lane_msg.data:
+            return
+
+        now = rospy.Time.now()
+        if now < self.perpendicular_straight_until:
+            return
+        if now < self.lane_ignore_until:
+            return
+        if now < self.perpendicular_cooldown_until:
+            return
+
+        self.perpendicular_straight_until = now + self.PERPENDICULAR_STRAIGHT_TIME
+        self.lane_ignore_until = now + self.LANE_IGNORE_TIME
+        self.perpendicular_cooldown_until = self.lane_ignore_until + self.PERPENDICULAR_COOLDOWN
+        self.parallel_dashed_watch_until = self.lane_ignore_until + self.PARALLEL_DASHED_WATCH_TIME
+        rospy.logwarn(
+            "90-degree yellow lane detected; straight entry %.1fs, turn PID resumes after that",
+            self.PERPENDICULAR_STRAIGHT_TIME.to_sec())
+
+    def cbFinalTurnLane(self, final_turn_msg):
+        if not final_turn_msg.data:
+            return
+
+        now = rospy.Time.now()
+        if now < self.final_turn_left_until:
+            return
+        if now < self.final_turn_cooldown_until:
+            return
+        if now > self.final_turn_armed_until and self.lost_lane_count < self.LOST_FAST_AFTER_COUNT:
+            return
+
+        self.final_turn_left_until = now + self.FINAL_TURN_LEFT_TIME
+        self.final_turn_cooldown_until = self.final_turn_left_until + self.FINAL_TURN_COOLDOWN
+        self.final_turn_armed_until = rospy.Time(0)
+        self.lost_lane_count = 0
+        rospy.logwarn(
+            "Final turn marker detected after lane loss; turning left for %.2fs",
+            self.FINAL_TURN_LEFT_TIME.to_sec())
+
+    def cbParallelDashedWhiteLane(self, parallel_dashed_msg):
+        if not parallel_dashed_msg.data:
+            return
+
+        now = rospy.Time.now()
+        if now > self.parallel_dashed_watch_until:
+            return
+        if now < self.parallel_dashed_cooldown_until:
+            return
+
+        self.parallel_dashed_forward_until = now + self.PARALLEL_DASHED_FORWARD_TIME
+        self.parallel_dashed_cooldown_until = (
+            self.parallel_dashed_forward_until + self.PARALLEL_DASHED_COOLDOWN)
+        rospy.logwarn(
+            "Parallel dashed white lane detected after 90-degree lane; driving straight for %.1fs",
+            self.PARALLEL_DASHED_FORWARD_TIME.to_sec())
+
+    def is_perpendicular_straight_active(self, now):
+        return now < self.perpendicular_straight_until
+
+    def is_final_turn_left_active(self, now):
+        return now < self.final_turn_left_until
+
+    def is_parallel_dashed_forward_active(self, now):
+        return now < self.parallel_dashed_forward_until
+
+    def publish_ignore_straight(self):
+        twist = Twist()
+        twist.linear.x = min(self.IGNORE_STRAIGHT_VEL, self.MAX_VEL, self.SPEED_HARD_CAP)
+        twist.angular.z = 0.0
+        self.lastError = 0.0
+        self.last_angular_cmd = 0.0
+        self.pub_cmd_vel.publish(twist)
+
+    def publish_final_turn_left(self):
+        twist = Twist()
+        twist.linear.x = min(self.FINAL_TURN_LEFT_LIN_VEL, self.MAX_VEL)
+        twist.angular.z = min(self.FINAL_TURN_LEFT_ANG_VEL, self.ANG_CLAMP)
+        self.lastError = 0.0
+        self.last_angular_cmd = twist.angular.z
+        self.pub_cmd_vel.publish(twist)
+
+    def record_lost_lane(self):
+        self.lost_lane_count += 1
+        if self.lost_lane_count >= self.LOST_FAST_AFTER_COUNT:
+            self.final_turn_armed_until = rospy.Time.now() + self.FINAL_TURN_ARM_TIME
+
+    def reset_lost_lane(self):
+        if self.lost_lane_count >= self.LOST_FAST_AFTER_COUNT:
+            rospy.logwarn_throttle(
+                1.0,
+                "Yellow lane detected after lane loss; keeping max speed")
+        self.lost_lane_count = 0
+
+    def get_lost_forward_speed(self):
+        return min(self.MAX_VEL, self.SPEED_HARD_CAP)
+
+    def publish_lost_forward(self):
+        twist = Twist()
+        twist.linear.x = self.get_lost_forward_speed()
+        twist.angular.z = 0.0
+        self.lastError = 0.0
+        self.last_angular_cmd = 0.0
+        self.pub_cmd_vel.publish(twist)
+
+    def cbFollowLane(self, desired_center):
+        center = desired_center.data
+        now = rospy.Time.now()
+
+        if not math.isfinite(center):
+            self.record_lost_lane()
+            self.publish_lost_forward()
+            rospy.logwarn_throttle(
+                1.0,
+                "Invalid lane center; lost_count=%d driving straight",
+                self.lost_lane_count)
+            return
+
+        self.last_lane_time = now
+        self.reset_lost_lane()
+
+        if self.is_red_stop_active(now):
+            self.publish_stop()
+            return
+
+        if self.is_final_turn_left_active(now):
+            self.publish_final_turn_left()
+            return
+
+        if self.is_parallel_dashed_forward_active(now):
+            self.publish_ignore_straight()
+            return
+
+        if self.is_perpendicular_straight_active(now):
+            self.publish_ignore_straight()
+            return
+
+        raw_error = center - self.LANE_CENTER
+        raw_error = max(min(raw_error, 420.0), -420.0)
+
+        if abs(raw_error) <= self.CENTER_DEADBAND:
+            error = 0.0
+        else:
+            error = math.copysign(abs(raw_error) - self.CENTER_DEADBAND, raw_error)
+
+        d_error = error - self.lastError
+        d_error = max(min(d_error, self.D_ERROR_CLAMP), -self.D_ERROR_CLAMP)
+
+        turn_detected = abs(error) >= self.TURN_SLOW_ERROR
+        if turn_detected:
+            self.was_turning = True
+            self.turn_distance_check_done = False
+
+        # Add a smooth nonlinear turn term only for larger offsets. The linear
+        # PD part is quiet on straights; this term helps the robot commit to
+        # tight curves before the lane leaves the camera view.
+        turn_boost = self.Kcurve * math.copysign((abs(error) / 280.0) ** 2, error)
+        angular_z = self.Kp * error + self.Kd * d_error + turn_boost
+        self.lastError = error
+
+        v = min(self.MAX_VEL, self.SPEED_HARD_CAP)
+        if abs(error) >= self.PRE_TURN_SLOW_ERROR:
+            v = min(v, self.PRE_TURN_MAX_VEL)
+
+        twist = Twist()
+        target_angular_z = -max(angular_z, -self.ANG_CLAMP) if angular_z < 0 \
+                           else -min(angular_z, self.ANG_CLAMP)
+        if abs(error) >= self.MIN_TURN_ERROR and abs(target_angular_z) < self.MIN_ANG_VEL:
+            target_angular_z = -math.copysign(self.MIN_ANG_VEL, error)
+
+        # Run the lane-distance guard once when a detected turn finishes. The
+        # detector publishes lane center, so raw_error is our distance proxy.
+        run_turn_distance_check = (
+            not turn_detected and
+            self.was_turning and
+            not self.turn_distance_check_done)
+        if run_turn_distance_check:
+            self.turn_distance_check_done = True
+            self.was_turning = False
+            rospy.logwarn_throttle(
+                0.5,
+                "Post-turn lane distance check: raw_error=%.1f threshold=%.1f",
+                raw_error,
+                self.LANE_PUSH_ERROR)
+
+        if run_turn_distance_check and abs(raw_error) >= self.LANE_PUSH_ERROR:
+            if abs(target_angular_z) < self.LANE_PUSH_MIN_ANG_VEL:
+                target_angular_z = -math.copysign(self.LANE_PUSH_MIN_ANG_VEL, raw_error)
+            rospy.logwarn_throttle(
+                1.0,
+                "One-shot lane distance correction: raw_error=%.1f speed=%.3f angular=%.3f",
+                raw_error,
+                v,
+                target_angular_z)
+
+        twist.linear.x = v
+        twist.angular.z = (self.ANG_SMOOTH * target_angular_z +
+                           (1.0 - self.ANG_SMOOTH) * self.last_angular_cmd)
+        self.last_angular_cmd = twist.angular.z
+        self.pub_cmd_vel.publish(twist)
+
+    def cbControlTimer(self, event):
+        now = rospy.Time.now()
+        if self.is_red_stop_active(now):
+            self.publish_stop()
+            return
+
+        if self.is_final_turn_left_active(now):
+            self.publish_final_turn_left()
+            return
+
+        if self.is_parallel_dashed_forward_active(now):
+            self.publish_ignore_straight()
+            return
+
+        if self.is_perpendicular_straight_active(now):
+            self.publish_ignore_straight()
+            return
+
+        if self.last_lane_time == rospy.Time(0):
+            self.record_lost_lane()
+            self.publish_lost_forward()
+            rospy.logwarn_throttle(
+                1.0,
+                "No lane detected yet; lost_count=%d speed=%.3f",
+                self.lost_lane_count,
+                self.get_lost_forward_speed())
+            return
+
+        lost_duration = now - self.last_lane_time
+        if lost_duration <= self.LOST_TIMEOUT:
+            return
+
+        self.record_lost_lane()
+        self.publish_lost_forward()
+        rospy.logwarn_throttle(
+            1.0,
+            "Lane lost; lost_count=%d speed=%.3f",
+            self.lost_lane_count,
+            self.get_lost_forward_speed())
+
+    def fnShutDown(self):
+        rospy.loginfo("Shutting down. cmd_vel will be 0")
+        self.pub_cmd_vel.publish(Twist())
+
+    def main(self):
+        rospy.spin()
+
+
+if __name__ == '__main__':
+    rospy.init_node('control_lane')
+    node = ControlLane()
+    node.main()

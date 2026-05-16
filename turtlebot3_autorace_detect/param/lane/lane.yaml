@@ -1,0 +1,120 @@
+---
+# Physical track tuning for two yellow lanes and sunlight/reflection.
+# Adjust from rqt_reconfigure only after checking /detect/image_* topics.
+detect:
+  lane:
+    # Steering sample row in the projected image. Bigger row is closer/later.
+    # Use a near visible row because the robot has about 5-8 cm of blind zone in
+    # front of the camera; steering from far rows makes it turn too early.
+    blind_zone_cm: 6.0
+    lookahead_row: 560
+    min_lane_pixels: 700
+    lane_width_px: 560
+    lane_width_ema_alpha: 0.12
+    road_width_cm: 25.0
+    robot_width_cm: 17.7
+    # Desired clearance between robot side and lane line.
+    # The center target is robot_width / 2 + side_clearance from a single line.
+    side_clearance_cm: 3.0
+    # Always anchor steering to one yellow boundary instead of averaging both.
+    # This keeps the robot beside the line instead of driving on top of it.
+    lane_anchor_side: left
+    require_anchor_lane: true
+    allow_opposite_lane_fallback: true
+    # Protect against the detector jumping from lane center to one boundary
+    # line during curves when only one yellow line is visible.
+    max_center_jump: 70
+    single_lane_max_jump: 45
+    single_lane_reject_jump: 180
+    single_lane_min_pixels: 250
+    single_lane_fallback_band_height: 180
+    single_lane_side_deadband_px: 45
+    single_lane_side_switch_margin_px: 170
+    min_peak_pixels: 8
+    # Ignore very far-field markings and wide horizontal blobs; steer from a
+    # local band around lookahead_row for stable behavior in intersections/curves.
+    lane_roi_top: 120
+    scan_band_height: 60
+    min_component_pixels: 120
+    min_component_height: 55
+    max_peak_width: 180
+    min_lane_separation_ratio: 0.45
+    max_lane_separation_ratio: 1.65
+    perpendicular:
+      enabled: false
+      roi_top: 260
+      min_pixels: 600
+      min_length_px: 180
+      max_line_gap_px: 50
+      hough_threshold: 40
+      angle_tolerance_deg: 18.0
+      confirm_frames: 1
+      cooldown_sec: 8.0
+    final_turn:
+      enabled: true
+      # Wide horizontal yellow marker used after the robot has lost normal lanes.
+      roi_top: 160
+      min_pixels: 700
+      min_width_ratio: 0.45
+      min_aspect: 5.0
+      min_height: 6
+      max_height: 90
+      row_coverage_ratio: 0.45
+      row_span_ratio: 0.55
+      confirm_frames: 1
+      cooldown_sec: 3.0
+    parallel_dashed_white:
+      enabled: true
+      # Detect vertical white dash segments after the 90-degree lane marker.
+      roi_top: 170
+      min_pixels: 180
+      min_components: 2
+      min_area: 45
+      min_width: 5
+      min_height: 14
+      max_width: 120
+      max_height: 170
+      min_aspect: 0.8
+      alignment_px: 90
+      min_vertical_span_px: 85
+      min_gap_px: 8
+      hue_l: 0
+      hue_h: 179
+      saturation_l: 0
+      saturation_h: 85
+      lightness_l: 120
+      lightness_h: 255
+      confirm_frames: 2
+      cooldown_sec: 10.0
+    red_rectangle:
+      enabled: true
+      # Stop when the rectangle reaches this row in the projected image.
+      # 560 is near the 5-8 cm blind-zone row, so the robot stops above it.
+      roi_top: 180
+      stop_row: 560
+      min_area: 250
+      min_width: 20
+      min_height: 12
+      min_extent: 0.35
+      max_aspect: 5.0
+      saturation_l: 80
+      lightness_l: 60
+      confirm_frames: 2
+
+    # White is not used for steering in your two-yellow-line track.
+    white:
+      hue_l: 0
+      hue_h: 0
+      saturation_l: 0
+      saturation_h: 0
+      lightness_l: 0
+      lightness_h: 0
+
+    # Daytime/light curtain tuning: reject mild glare while keeping yellow tape.
+    yellow:
+      hue_l: 15
+      hue_h: 40
+      saturation_l: 52
+      saturation_h: 255
+      lightness_l: 75
+      lightness_h: 255

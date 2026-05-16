@@ -1,0 +1,17 @@
+<launch>
+  <arg name="lane_max_vel" default="0.220"/>
+  <arg name="turn_kp" default="2.3"/>
+  <arg name="turn_kd" default="0.095"/>
+  <arg name="turn_max_ang_vel" default="2.84"/>
+  <arg name="turn_min_ang_vel" default="1.00"/>
+  <arg name="turn_tolerance" default="0.035"/>
+
+  <node pkg="turtlebot3_autorace_driving" type="control_moving" name="control_moving" output="screen">
+    <param name="lane_max_vel" value="$(arg lane_max_vel)"/>
+    <param name="turn_kp" value="$(arg turn_kp)"/>
+    <param name="turn_kd" value="$(arg turn_kd)"/>
+    <param name="turn_max_ang_vel" value="$(arg turn_max_ang_vel)"/>
+    <param name="turn_min_ang_vel" value="$(arg turn_min_ang_vel)"/>
+    <param name="turn_tolerance" value="$(arg turn_tolerance)"/>
+  </node>
+</launch>

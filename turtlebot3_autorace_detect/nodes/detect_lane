@@ -1,0 +1,1607 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+################################################################################
+# Copyright 2018 ROBOTIS CO., LTD.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+################################################################################
+
+# Authors: Leon Jung, Gilbert, Ashe Kim, Special Thanks : Roger Sacchelli
+
+import rospy
+import numpy as np
+import cv2
+from cv_bridge import CvBridge
+from std_msgs.msg import UInt8, Float64, Bool
+from sensor_msgs.msg import Image, CompressedImage
+from dynamic_reconfigure.server import Server
+from turtlebot3_autorace_detect.cfg import DetectLaneParamsConfig
+
+class DetectLane():
+    def __init__(self):
+        self.hue_white_l = rospy.get_param("~detect/lane/white/hue_l", 0)
+        self.hue_white_h = rospy.get_param("~detect/lane/white/hue_h", 179)
+        self.saturation_white_l = rospy.get_param("~detect/lane/white/saturation_l", 0)
+        self.saturation_white_h = rospy.get_param("~detect/lane/white/saturation_h", 70)
+        self.lightness_white_l = rospy.get_param("~detect/lane/white/lightness_l", 105)
+        self.lightness_white_h = rospy.get_param("~detect/lane/white/lightness_h", 255)
+
+        self.hue_yellow_l = rospy.get_param("~detect/lane/yellow/hue_l", 10)
+        self.hue_yellow_h = rospy.get_param("~detect/lane/yellow/hue_h", 127)
+        self.saturation_yellow_l = rospy.get_param("~detect/lane/yellow/saturation_l", 70)
+        self.saturation_yellow_h = rospy.get_param("~detect/lane/yellow/saturation_h", 255)
+        self.lightness_yellow_l = rospy.get_param("~detect/lane/yellow/lightness_l", 95)
+        self.lightness_yellow_h = rospy.get_param("~detect/lane/yellow/lightness_h", 255)
+
+        # Physical-track tuning parameters. The project track uses two yellow
+        # lane markings and strong sunlight can change the apparent brightness.
+        # lookahead_row chooses which y-row in the bird-eye image is used for
+        # steering: bigger row = closer to the robot = later turns. Keep this
+        # near the closest stable visible road because the robot has about
+        # 5-8 cm of blind zone in front of the camera.
+        self.blind_zone_cm = rospy.get_param("~detect/lane/blind_zone_cm", 6.5)
+        default_lookahead_row = int(np.clip(700 - 8 * self.blind_zone_cm, 480, 560))
+        self.lookahead_row = rospy.get_param("~detect/lane/lookahead_row", default_lookahead_row)
+        self.min_lane_pixels = rospy.get_param("~detect/lane/min_lane_pixels", 700)
+        self.lane_width_px = float(rospy.get_param("~detect/lane/lane_width_px", 560))
+        self.current_lane_width_px = self.lane_width_px
+        self.lane_width_ema_alpha = rospy.get_param("~detect/lane/lane_width_ema_alpha", 0.12)
+        self.road_width_cm = rospy.get_param("~detect/lane/road_width_cm", 25.0)
+        self.robot_width_cm = rospy.get_param("~detect/lane/robot_width_cm", 17.7)
+        self.side_clearance_cm = rospy.get_param("~detect/lane/side_clearance_cm", 5.5)
+        self.lane_anchor_side = rospy.get_param("~detect/lane/lane_anchor_side", "left")
+        self.require_anchor_lane = rospy.get_param("~detect/lane/require_anchor_lane", True)
+        self.allow_opposite_lane_fallback = rospy.get_param(
+            "~detect/lane/allow_opposite_lane_fallback", True)
+        if self.lane_anchor_side not in ("left", "right"):
+            rospy.logwarn(
+                "[detect_lane] invalid lane_anchor_side=%s; using left",
+                self.lane_anchor_side)
+            self.lane_anchor_side = "left"
+        self.max_center_jump = rospy.get_param("~detect/lane/max_center_jump", 70)
+        self.single_lane_max_jump = rospy.get_param("~detect/lane/single_lane_max_jump", 45)
+        self.single_lane_reject_jump = rospy.get_param("~detect/lane/single_lane_reject_jump", 180)
+        self.single_lane_min_pixels = rospy.get_param("~detect/lane/single_lane_min_pixels", 250)
+        self.single_lane_fallback_band_height = rospy.get_param("~detect/lane/single_lane_fallback_band_height", 180)
+        self.min_peak_pixels = rospy.get_param("~detect/lane/min_peak_pixels", 8)
+        self.lane_roi_top = rospy.get_param("~detect/lane/lane_roi_top", 120)
+        self.scan_band_height = rospy.get_param("~detect/lane/scan_band_height", 60)
+        self.min_component_pixels = rospy.get_param("~detect/lane/min_component_pixels", 120)
+        self.min_component_height = rospy.get_param("~detect/lane/min_component_height", 55)
+        self.max_peak_width = rospy.get_param("~detect/lane/max_peak_width", 180)
+        self.min_lane_separation_ratio = rospy.get_param("~detect/lane/min_lane_separation_ratio", 0.45)
+        self.max_lane_separation_ratio = rospy.get_param("~detect/lane/max_lane_separation_ratio", 1.65)
+        self.single_lane_side_deadband_px = rospy.get_param("~detect/lane/single_lane_side_deadband_px", 45)
+        self.single_lane_side_switch_margin_px = rospy.get_param(
+            "~detect/lane/single_lane_side_switch_margin_px", 170)
+        self.single_lane_center_offset_px = self.compute_single_lane_center_offset()
+        self.perpendicular_enabled = rospy.get_param("~detect/lane/perpendicular/enabled", True)
+        self.perpendicular_roi_top = rospy.get_param("~detect/lane/perpendicular/roi_top", 300)
+        self.perpendicular_min_pixels = rospy.get_param("~detect/lane/perpendicular/min_pixels", 450)
+        self.perpendicular_min_length_px = rospy.get_param("~detect/lane/perpendicular/min_length_px", 180)
+        self.perpendicular_max_line_gap_px = rospy.get_param("~detect/lane/perpendicular/max_line_gap_px", 50)
+        self.perpendicular_hough_threshold = rospy.get_param("~detect/lane/perpendicular/hough_threshold", 35)
+        self.perpendicular_angle_tolerance_deg = rospy.get_param("~detect/lane/perpendicular/angle_tolerance_deg", 18.0)
+        self.perpendicular_confirm_frames = rospy.get_param("~detect/lane/perpendicular/confirm_frames", 1)
+        self.perpendicular_cooldown = rospy.Duration(rospy.get_param("~detect/lane/perpendicular/cooldown_sec", 8.0))
+        self.final_turn_enabled = rospy.get_param("~detect/lane/final_turn/enabled", True)
+        self.final_turn_roi_top = rospy.get_param("~detect/lane/final_turn/roi_top", 160)
+        self.final_turn_min_pixels = rospy.get_param("~detect/lane/final_turn/min_pixels", 700)
+        self.final_turn_min_width_ratio = rospy.get_param("~detect/lane/final_turn/min_width_ratio", 0.45)
+        self.final_turn_min_aspect = rospy.get_param("~detect/lane/final_turn/min_aspect", 5.0)
+        self.final_turn_min_height = rospy.get_param("~detect/lane/final_turn/min_height", 6)
+        self.final_turn_max_height = rospy.get_param("~detect/lane/final_turn/max_height", 90)
+        self.final_turn_row_coverage_ratio = rospy.get_param(
+            "~detect/lane/final_turn/row_coverage_ratio", 0.45)
+        self.final_turn_row_span_ratio = rospy.get_param(
+            "~detect/lane/final_turn/row_span_ratio", 0.55)
+        self.final_turn_confirm_frames = rospy.get_param("~detect/lane/final_turn/confirm_frames", 1)
+        self.final_turn_cooldown = rospy.Duration(rospy.get_param("~detect/lane/final_turn/cooldown_sec", 3.0))
+        self.parallel_dashed_enabled = rospy.get_param("~detect/lane/parallel_dashed_white/enabled", True)
+        self.parallel_dashed_roi_top = rospy.get_param("~detect/lane/parallel_dashed_white/roi_top", 170)
+        self.parallel_dashed_min_pixels = rospy.get_param("~detect/lane/parallel_dashed_white/min_pixels", 180)
+        self.parallel_dashed_min_components = rospy.get_param("~detect/lane/parallel_dashed_white/min_components", 2)
+        self.parallel_dashed_min_area = rospy.get_param("~detect/lane/parallel_dashed_white/min_area", 45)
+        self.parallel_dashed_min_width = rospy.get_param("~detect/lane/parallel_dashed_white/min_width", 5)
+        self.parallel_dashed_min_height = rospy.get_param("~detect/lane/parallel_dashed_white/min_height", 14)
+        self.parallel_dashed_max_width = rospy.get_param("~detect/lane/parallel_dashed_white/max_width", 120)
+        self.parallel_dashed_max_height = rospy.get_param("~detect/lane/parallel_dashed_white/max_height", 170)
+        self.parallel_dashed_min_aspect = rospy.get_param("~detect/lane/parallel_dashed_white/min_aspect", 0.8)
+        self.parallel_dashed_alignment_px = rospy.get_param("~detect/lane/parallel_dashed_white/alignment_px", 90)
+        self.parallel_dashed_min_vertical_span_px = rospy.get_param("~detect/lane/parallel_dashed_white/min_vertical_span_px", 85)
+        self.parallel_dashed_min_gap_px = rospy.get_param("~detect/lane/parallel_dashed_white/min_gap_px", 8)
+        self.parallel_dashed_hue_l = rospy.get_param("~detect/lane/parallel_dashed_white/hue_l", 0)
+        self.parallel_dashed_hue_h = rospy.get_param("~detect/lane/parallel_dashed_white/hue_h", 179)
+        self.parallel_dashed_saturation_l = rospy.get_param("~detect/lane/parallel_dashed_white/saturation_l", 0)
+        self.parallel_dashed_saturation_h = rospy.get_param("~detect/lane/parallel_dashed_white/saturation_h", 85)
+        self.parallel_dashed_lightness_l = rospy.get_param("~detect/lane/parallel_dashed_white/lightness_l", 120)
+        self.parallel_dashed_lightness_h = rospy.get_param("~detect/lane/parallel_dashed_white/lightness_h", 255)
+        self.parallel_dashed_confirm_frames = rospy.get_param("~detect/lane/parallel_dashed_white/confirm_frames", 2)
+        self.parallel_dashed_cooldown = rospy.Duration(
+            rospy.get_param("~detect/lane/parallel_dashed_white/cooldown_sec", 10.0))
+        self.red_rect_enabled = rospy.get_param("~detect/lane/red_rectangle/enabled", True)
+        self.red_rect_roi_top = rospy.get_param("~detect/lane/red_rectangle/roi_top", 180)
+        self.red_rect_stop_row = rospy.get_param(
+            "~detect/lane/red_rectangle/stop_row", default_lookahead_row)
+        self.red_rect_min_area = rospy.get_param("~detect/lane/red_rectangle/min_area", 250)
+        self.red_rect_min_width = rospy.get_param("~detect/lane/red_rectangle/min_width", 20)
+        self.red_rect_min_height = rospy.get_param("~detect/lane/red_rectangle/min_height", 12)
+        self.red_rect_min_extent = rospy.get_param("~detect/lane/red_rectangle/min_extent", 0.35)
+        self.red_rect_max_aspect = rospy.get_param("~detect/lane/red_rectangle/max_aspect", 5.0)
+        self.red_rect_saturation_l = rospy.get_param("~detect/lane/red_rectangle/saturation_l", 80)
+        self.red_rect_lightness_l = rospy.get_param("~detect/lane/red_rectangle/lightness_l", 60)
+        self.red_rect_confirm_frames = rospy.get_param("~detect/lane/red_rectangle/confirm_frames", 2)
+
+        self.is_calibration_mode = rospy.get_param("~is_detection_calibration_mode", False)
+        if self.is_calibration_mode == True:
+            srv_detect_lane = Server(DetectLaneParamsConfig, self.cbGetDetectLaneParam)
+
+        self.sub_image_type = "raw"         # you can choose image type "compressed", "raw"
+        self.pub_image_type = "compressed"  # you can choose image type "compressed", "raw"
+
+        if self.sub_image_type == "compressed":
+            # subscribes compressed image
+            self.sub_image_original = rospy.Subscriber('/detect/image_input/compressed', CompressedImage, self.cbFindLane, queue_size = 1)
+        elif self.sub_image_type == "raw":
+            # subscribes raw image
+            self.sub_image_original = rospy.Subscriber('/detect/image_input', Image, self.cbFindLane, queue_size = 1)
+
+        if self.pub_image_type == "compressed":
+            # publishes lane image in compressed type 
+            self.pub_image_lane = rospy.Publisher('/detect/image_output/compressed', CompressedImage, queue_size = 1)
+        elif self.pub_image_type == "raw":
+            # publishes lane image in raw type
+            self.pub_image_lane = rospy.Publisher('/detect/image_output', Image, queue_size = 1)
+
+        # Marker publishers always created (both modes) so rqt can show what
+        # the detector sees during normal operation, not just calibration.
+        if self.pub_image_type == "compressed":
+            self.pub_image_white_lane = rospy.Publisher('/detect/image_output_sub1/compressed', CompressedImage, queue_size=1)
+            self.pub_image_yellow_lane = rospy.Publisher('/detect/image_output_sub2/compressed', CompressedImage, queue_size=1)
+        elif self.pub_image_type == "raw":
+            self.pub_image_white_lane = rospy.Publisher('/detect/image_output_sub1', Image, queue_size=1)
+            self.pub_image_yellow_lane = rospy.Publisher('/detect/image_output_sub2', Image, queue_size=1)
+
+        # Initialize fits to None so make_lane can guard against missing data.
+        self.left_fit = None
+        self.right_fit = None
+        self.left_fitx = None
+        self.right_fitx = None
+
+        self.pub_lane = rospy.Publisher('/detect/lane', Float64, queue_size = 1)
+        self.pub_perpendicular_lane = rospy.Publisher('/detect/perpendicular_lane', Bool, queue_size=1)
+        self.pub_final_turn_lane = rospy.Publisher('/detect/final_turn_lane', Bool, queue_size=1)
+        self.pub_parallel_dashed_white_lane = rospy.Publisher(
+            '/detect/parallel_dashed_white_lane', Bool, queue_size=1)
+        self.pub_red_stop = rospy.Publisher('/detect/red_stop', Bool, queue_size=1)
+
+        # subscribes state : yellow line reliability
+        self.pub_yellow_line_reliability = rospy.Publisher('/detect/yellow_line_reliability', UInt8, queue_size=1)
+ 
+        # subscribes state : white line reliability
+        self.pub_white_line_reliability = rospy.Publisher('/detect/white_line_reliability', UInt8, queue_size=1)
+ 
+        self.cvBridge = CvBridge()
+
+        self.counter = 1
+
+        self.window_width = 1000.
+        self.window_height = 600.
+
+        self.reliability_white_line = 100
+        self.reliability_yellow_line = 100
+        self.last_published_center = None
+        self.last_single_lane_side = None
+        self.perpendicular_seen_frames = 0
+        self.last_perpendicular_publish_time = rospy.Time(0)
+        self.final_turn_seen_frames = 0
+        self.last_final_turn_publish_time = rospy.Time(0)
+        self.parallel_dashed_seen_frames = 0
+        self.last_parallel_dashed_publish_time = rospy.Time(0)
+        self.red_rect_seen_frames = 0
+
+    def safe_publish(self, publisher, msg, topic_name):
+        if rospy.is_shutdown():
+            return False
+
+        try:
+            publisher.publish(msg)
+            return True
+        except rospy.ROSException as e:
+            rospy.logwarn_throttle(
+                2.0,
+                "[detect_lane] skipped publish to %s: %s",
+                topic_name,
+                e)
+            return False
+
+    def compute_single_lane_center_offset(self, lane_width_px=None):
+        if self.road_width_cm <= 0.0:
+            return self.current_lane_width_px / 2.0
+
+        if lane_width_px is None:
+            lane_width_px = self.current_lane_width_px
+
+        center_offset_cm = (self.robot_width_cm / 2.0) + self.side_clearance_cm
+        offset_px = lane_width_px * center_offset_cm / self.road_width_cm
+        return float(np.clip(offset_px, 0.0, lane_width_px))
+
+    def update_lane_width_from_pair(self, observed_width_px):
+        if not np.isfinite(observed_width_px):
+            return
+
+        min_width = self.lane_width_px * self.min_lane_separation_ratio
+        max_width = self.lane_width_px * self.max_lane_separation_ratio
+        if observed_width_px < min_width or observed_width_px > max_width:
+            return
+
+        alpha = float(np.clip(self.lane_width_ema_alpha, 0.0, 1.0))
+        self.current_lane_width_px = (
+            (1.0 - alpha) * self.current_lane_width_px +
+            alpha * observed_width_px)
+        self.single_lane_center_offset_px = self.compute_single_lane_center_offset()
+
+    def center_from_single_lane_x(self, lane_x, image_width, side_hint=None):
+        robot_center_x = image_width / 2.0
+
+        if side_hint in ('left', 'right'):
+            side = side_hint
+        elif (self.last_single_lane_side is not None and
+                abs(lane_x - robot_center_x) <= self.single_lane_side_switch_margin_px):
+            side = self.last_single_lane_side
+        elif lane_x <= robot_center_x:
+            side = 'left'
+        else:
+            side = 'right'
+
+        if (self.last_single_lane_side is not None and
+                side != self.last_single_lane_side and
+                abs(lane_x - robot_center_x) <= self.single_lane_side_deadband_px):
+            side = self.last_single_lane_side
+
+        if (self.require_anchor_lane and side != self.lane_anchor_side and
+                not self.allow_opposite_lane_fallback):
+            rospy.logwarn_throttle(
+                1.0,
+                "[detect_lane] ignoring %s-only lane; waiting for %s anchor",
+                side,
+                self.lane_anchor_side)
+            return None, False, False
+
+        if self.require_anchor_lane and side != self.lane_anchor_side:
+            rospy.logwarn_throttle(
+                1.0,
+                "[detect_lane] using %s-only fallback; %s anchor not visible",
+                side,
+                self.lane_anchor_side)
+
+        self.last_single_lane_side = side
+
+        if side == 'left':
+            return float(lane_x + self.single_lane_center_offset_px), True, False
+
+        return float(lane_x - self.single_lane_center_offset_px), False, True
+
+    def center_from_lane_pair(self, left_x, right_x):
+        if self.lane_anchor_side == "right":
+            return float(right_x - self.single_lane_center_offset_px), False, True
+
+        return float(left_x + self.single_lane_center_offset_px), True, False
+
+    def filter_lane_components(self, mask):
+        filtered = np.zeros_like(mask)
+        height = mask.shape[0]
+        roi_top = int(max(0, min(self.lane_roi_top, height - 1)))
+        working = mask.copy()
+        working[:roi_top, :] = 0
+
+        component_count, labels, stats, _ = cv2.connectedComponentsWithStats(working, 8)
+        for component_index in range(1, component_count):
+            x = stats[component_index, cv2.CC_STAT_LEFT]
+            y = stats[component_index, cv2.CC_STAT_TOP]
+            w = stats[component_index, cv2.CC_STAT_WIDTH]
+            h = stats[component_index, cv2.CC_STAT_HEIGHT]
+            area = stats[component_index, cv2.CC_STAT_AREA]
+
+            reaches_steering_band = (
+                y <= self.lookahead_row + self.scan_band_height and
+                y + h >= self.lookahead_row - self.scan_band_height)
+            reaches_near_field = y + h >= int(height * 0.62)
+
+            if area < self.min_component_pixels:
+                continue
+            if h < self.min_component_height and not reaches_steering_band:
+                continue
+            if (w > self.max_peak_width * 4 and
+                    h < self.scan_band_height and
+                    y + h < int(height * 0.70)):
+                continue
+            if not (reaches_steering_band or reaches_near_field):
+                continue
+
+            filtered[labels == component_index] = 255
+
+        return filtered
+
+    def extract_peaks_from_band(self, yellow_mask, y_low, y_high, threshold_ratio=0.30):
+        if y_high <= y_low:
+            return []
+
+        band = yellow_mask[y_low:y_high, :]
+        hist = np.count_nonzero(band, axis=0)
+        if hist.size == 0 or np.max(hist) < self.min_peak_pixels:
+            return []
+
+        threshold = max(self.min_peak_pixels, int(np.max(hist) * threshold_ratio))
+        active = hist >= threshold
+        peaks = []
+        start = None
+
+        for idx, is_active in enumerate(active):
+            if is_active and start is None:
+                start = idx
+            elif not is_active and start is not None:
+                self.add_scanline_peak(peaks, hist, start, idx - 1)
+                start = None
+
+        if start is not None:
+            self.add_scanline_peak(peaks, hist, start, len(active) - 1)
+
+        peaks.sort(key=lambda peak: peak['strength'], reverse=True)
+        return peaks
+
+    def extract_scanline_peaks(self, yellow_mask):
+        height, width = yellow_mask.shape[:2]
+        lookahead = int(max(0, min(self.lookahead_row, height - 1)))
+        half_band = max(8, int(self.scan_band_height / 2))
+        y_low = max(self.lane_roi_top, lookahead - half_band)
+        y_high = min(height, lookahead + half_band)
+        return self.extract_peaks_from_band(yellow_mask, y_low, y_high)
+
+    def add_scanline_peak(self, peaks, hist, start, end):
+        width = end - start + 1
+        if width <= 0 or width > self.max_peak_width:
+            return
+
+        xs = np.arange(start, end + 1)
+        weights = hist[start:end + 1]
+        strength = float(np.sum(weights))
+        if strength < self.min_peak_pixels * 2:
+            return
+
+        x_center = float(np.average(xs, weights=weights))
+        peaks.append({'x': x_center, 'strength': strength, 'width': width})
+
+    def choose_center_from_peaks(self, peaks, image_width, single_lane_side_hint=None):
+        if not peaks:
+            return None, False, False
+
+        reference_center = self.last_published_center
+        if reference_center is None:
+            reference_center = image_width / 2.0
+
+        expected_width = self.current_lane_width_px
+        min_separation = expected_width * self.min_lane_separation_ratio
+        max_separation = expected_width * self.max_lane_separation_ratio
+        best_pair = None
+        best_score = None
+        best_separation = None
+
+        for first_index in range(len(peaks)):
+            for second_index in range(first_index + 1, len(peaks)):
+                left_x, right_x = sorted([peaks[first_index]['x'], peaks[second_index]['x']])
+                separation = right_x - left_x
+                if separation < min_separation or separation > max_separation:
+                    continue
+
+                center = self.center_from_lane_pair(left_x, right_x)[0]
+                score = (
+                    abs(separation - expected_width) +
+                    0.35 * abs(center - reference_center) -
+                    0.002 * (peaks[first_index]['strength'] + peaks[second_index]['strength']))
+
+                if best_score is None or score < best_score:
+                    best_pair = self.center_from_lane_pair(left_x, right_x)
+                    best_score = score
+                    best_separation = separation
+
+        if best_pair is not None:
+            self.update_lane_width_from_pair(best_separation)
+            return best_pair
+
+        def single_peak_priority(peak):
+            side = 'left' if peak['x'] <= image_width / 2.0 else 'right'
+            anchor_cost = 0 if side == self.lane_anchor_side else 1
+            return anchor_cost, -peak['strength']
+
+        for peak in sorted(peaks, key=single_peak_priority):
+            side_hint = single_lane_side_hint if len(peaks) == 1 else None
+            center = self.center_from_single_lane_x(
+                peak['x'], image_width, side_hint)
+            if center[0] is not None:
+                return center
+
+        return None, False, False
+
+    def find_histogram_centers(self, yellow_mask):
+        peaks = self.extract_scanline_peaks(yellow_mask)
+        side_hint = None
+        if peaks:
+            side_hint = self.estimate_single_lane_side(yellow_mask, peaks[0]['x'])
+        return self.choose_center_from_peaks(peaks, yellow_mask.shape[1], side_hint)
+
+    def estimate_single_lane_side(self, yellow_mask, lane_x):
+        height, width = yellow_mask.shape[:2]
+        robot_center_x = width / 2.0
+        y_low = max(self.lane_roi_top, int(height * 0.62))
+        y_high = height
+
+        if y_high <= y_low:
+            return None
+
+        peaks = self.extract_peaks_from_band(yellow_mask, y_low, y_high, threshold_ratio=0.20)
+        near_x = None
+
+        if peaks:
+            best_peak = min(peaks, key=lambda peak: abs(peak['x'] - lane_x))
+            near_x = best_peak['x']
+        else:
+            band = yellow_mask[y_low:y_high, :]
+            ys, xs = np.nonzero(band)
+            if xs.size >= self.single_lane_min_pixels:
+                near_x = float(np.median(xs))
+
+        if near_x is None:
+            return None
+
+        if (self.last_single_lane_side is not None and
+                abs(near_x - robot_center_x) <= self.single_lane_side_switch_margin_px):
+            return self.last_single_lane_side
+
+        if near_x <= robot_center_x:
+            return 'left'
+
+        return 'right'
+
+    def find_near_visible_center(self, yellow_mask):
+        height, width = yellow_mask.shape[:2]
+        lookahead = int(max(0, min(self.lookahead_row, height - 1)))
+        half_band = max(int(self.single_lane_fallback_band_height / 2),
+                        int(self.scan_band_height / 2))
+        search_bands = [
+            (max(self.lane_roi_top, lookahead - half_band),
+             min(height, lookahead + half_band)),
+            (max(self.lane_roi_top, int(height * 0.55)), height)
+        ]
+
+        for y_low, y_high in search_bands:
+            if y_high <= y_low:
+                continue
+
+            band = yellow_mask[y_low:y_high, :]
+            if np.count_nonzero(band) < self.single_lane_min_pixels:
+                continue
+
+            peaks = self.extract_peaks_from_band(
+                yellow_mask, y_low, y_high, threshold_ratio=0.22)
+            side_hint = None
+            if peaks:
+                side_hint = self.estimate_single_lane_side(yellow_mask, peaks[0]['x'])
+            center, left_found, right_found = self.choose_center_from_peaks(
+                peaks, width, side_hint)
+            if center is not None:
+                rospy.logwarn_throttle(
+                    1.0,
+                    "[detect_lane] using near visible lane fallback: center=%.1f left=%s right=%s",
+                    center,
+                    left_found,
+                    right_found)
+                return center, left_found, right_found
+
+        return None, False, False
+
+    def find_split_from_two_lanes(self, yellow_mask):
+        height, width = yellow_mask.shape[:2]
+        y_low = max(self.lane_roi_top, int(height * 0.50))
+        y_high = height
+        peaks = self.extract_peaks_from_band(yellow_mask, y_low, y_high, threshold_ratio=0.28)
+
+        if len(peaks) < 2:
+            return None
+
+        min_separation = self.current_lane_width_px * self.min_lane_separation_ratio
+        max_separation = self.current_lane_width_px * self.max_lane_separation_ratio
+        best_pair = None
+        best_score = None
+
+        for first_index in range(len(peaks)):
+            for second_index in range(first_index + 1, len(peaks)):
+                left_x, right_x = sorted([peaks[first_index]['x'], peaks[second_index]['x']])
+                separation = right_x - left_x
+                if separation < min_separation or separation > max_separation:
+                    continue
+
+                score = abs(separation - self.current_lane_width_px)
+                if best_score is None or score < best_score:
+                    best_pair = (left_x, right_x)
+                    best_score = score
+
+        if best_pair is None:
+            return None
+
+        return int((best_pair[0] + best_pair[1]) / 2.0)
+
+    def detect_perpendicular_lane(self, yellow_mask):
+        if not self.perpendicular_enabled:
+            return False
+
+        height, width = yellow_mask.shape[:2]
+        roi_top = int(np.clip(self.perpendicular_roi_top, self.lane_roi_top, height - 1))
+        roi = yellow_mask[roi_top:, :]
+
+        if np.count_nonzero(roi) < self.perpendicular_min_pixels:
+            return False
+
+        horizontal_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 3))
+        roi = cv2.morphologyEx(roi, cv2.MORPH_CLOSE, horizontal_kernel)
+        min_l_shape_line_length = max(60.0, self.perpendicular_min_length_px * 0.45)
+        lines = cv2.HoughLinesP(
+            roi,
+            1,
+            np.pi / 180.0,
+            threshold=self.perpendicular_hough_threshold,
+            minLineLength=int(min_l_shape_line_length),
+            maxLineGap=self.perpendicular_max_line_gap_px)
+
+        if lines is None:
+            return False
+
+        best_length = 0.0
+        horizontal_lines = []
+        vertical_lines = []
+
+        for line in lines:
+            x1, y1, x2, y2 = line[0]
+            dx = float(x2 - x1)
+            dy = float(y2 - y1)
+            length = float(np.hypot(dx, dy))
+
+            if length < min_l_shape_line_length:
+                continue
+
+            angle = abs(np.degrees(np.arctan2(dy, dx)))
+            if angle > 90.0:
+                angle = 180.0 - angle
+
+            if angle <= self.perpendicular_angle_tolerance_deg:
+                if length >= self.perpendicular_min_length_px:
+                    best_length = max(best_length, length)
+                if length >= min_l_shape_line_length:
+                    horizontal_lines.append({
+                        'x1': min(x1, x2),
+                        'x2': max(x1, x2),
+                        'y': (y1 + y2) / 2.0,
+                        'length': length})
+            elif angle >= 90.0 - self.perpendicular_angle_tolerance_deg:
+                if length >= min_l_shape_line_length:
+                    vertical_lines.append({
+                        'x': (x1 + x2) / 2.0,
+                        'y1': min(y1, y2),
+                        'y2': max(y1, y2),
+                        'length': length})
+
+        if best_length >= self.perpendicular_min_length_px:
+            rospy.logwarn_throttle(
+                1.0,
+                "[detect_lane] perpendicular lane candidate length=%.1f",
+                best_length)
+            return True
+
+        corner_tolerance = max(35.0, self.perpendicular_max_line_gap_px + 20.0)
+        for horizontal in horizontal_lines:
+            for vertical in vertical_lines:
+                x_near_corner = (
+                    abs(vertical['x'] - horizontal['x1']) <= corner_tolerance or
+                    abs(vertical['x'] - horizontal['x2']) <= corner_tolerance)
+                y_near_corner = (
+                    abs(horizontal['y'] - vertical['y1']) <= corner_tolerance or
+                    abs(horizontal['y'] - vertical['y2']) <= corner_tolerance)
+
+                if x_near_corner and y_near_corner:
+                    rospy.logwarn_throttle(
+                        1.0,
+                        "[detect_lane] 90-degree yellow lane candidate h=%.1f v=%.1f",
+                        horizontal['length'],
+                        vertical['length'])
+                    return True
+
+        return False
+
+    def publish_perpendicular_lane(self, yellow_mask):
+        raw_detected = self.detect_perpendicular_lane(yellow_mask)
+
+        if raw_detected:
+            self.perpendicular_seen_frames += 1
+        else:
+            self.perpendicular_seen_frames = 0
+
+        now = rospy.Time.now()
+        detected = self.perpendicular_seen_frames >= self.perpendicular_confirm_frames
+        cooldown_done = (
+            self.last_perpendicular_publish_time == rospy.Time(0) or
+            now - self.last_perpendicular_publish_time >= self.perpendicular_cooldown)
+
+        msg = Bool()
+        msg.data = False
+
+        if detected and cooldown_done:
+            msg.data = True
+            self.last_perpendicular_publish_time = now
+            self.perpendicular_seen_frames = 0
+            rospy.logwarn("[detect_lane] perpendicular lane detected")
+
+        self.pub_perpendicular_lane.publish(msg)
+
+    def detect_final_turn_lane(self, yellow_mask):
+        if not self.final_turn_enabled:
+            return False
+
+        height, width = yellow_mask.shape[:2]
+        roi_top = int(np.clip(self.final_turn_roi_top, 0, height - 1))
+        roi = yellow_mask[roi_top:, :]
+
+        if np.count_nonzero(roi) < self.final_turn_min_pixels:
+            return False
+
+        close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (35, 5))
+        roi = cv2.morphologyEx(roi, cv2.MORPH_CLOSE, close_kernel)
+        if self.detect_final_turn_row_band(roi, roi_top, width):
+            return True
+
+        component_count, labels, stats, _ = cv2.connectedComponentsWithStats(roi, 8)
+        min_width = width * self.final_turn_min_width_ratio
+
+        for component_index in range(1, component_count):
+            x = stats[component_index, cv2.CC_STAT_LEFT]
+            y = stats[component_index, cv2.CC_STAT_TOP]
+            w = stats[component_index, cv2.CC_STAT_WIDTH]
+            h = stats[component_index, cv2.CC_STAT_HEIGHT]
+            area = stats[component_index, cv2.CC_STAT_AREA]
+
+            if area < self.final_turn_min_pixels:
+                continue
+            if w < min_width:
+                continue
+            if h < self.final_turn_min_height or h > self.final_turn_max_height:
+                continue
+
+            aspect = float(w) / float(max(h, 1))
+            if aspect < self.final_turn_min_aspect:
+                continue
+
+            rospy.logwarn_throttle(
+                1.0,
+                "[detect_lane] final left-turn marker candidate x=%d y=%d w=%d h=%d",
+                x,
+                y + roi_top,
+                w,
+                h)
+            return True
+
+        return False
+
+    def detect_final_turn_row_band(self, roi, roi_top, image_width):
+        row_counts = np.count_nonzero(roi, axis=1)
+        min_pixels_per_row = max(20, int(image_width * self.final_turn_row_coverage_ratio))
+        active_rows = row_counts >= min_pixels_per_row
+        start = None
+
+        for row_index, is_active in enumerate(active_rows):
+            if is_active and start is None:
+                start = row_index
+            elif not is_active and start is not None:
+                if self.is_final_turn_row_band(roi, start, row_index, roi_top, image_width):
+                    return True
+                start = None
+
+        if start is not None:
+            return self.is_final_turn_row_band(roi, start, len(active_rows), roi_top, image_width)
+
+        return False
+
+    def is_final_turn_row_band(self, roi, y_start, y_end, roi_top, image_width):
+        band_height = y_end - y_start
+        if band_height < self.final_turn_min_height or band_height > self.final_turn_max_height:
+            return False
+
+        band = roi[y_start:y_end, :]
+        ys, xs = np.nonzero(band)
+        if xs.size < self.final_turn_min_pixels:
+            return False
+
+        span = int(xs.max() - xs.min() + 1)
+        min_span = int(image_width * self.final_turn_row_span_ratio)
+        if span < min_span:
+            return False
+
+        aspect = float(span) / float(max(band_height, 1))
+        if aspect < self.final_turn_min_aspect:
+            return False
+
+        rospy.logwarn_throttle(
+            1.0,
+            "[detect_lane] final turn row-band candidate y=%d h=%d span=%d pixels=%d",
+            y_start + roi_top,
+            band_height,
+            span,
+            int(xs.size))
+        return True
+
+    def publish_final_turn_lane(self, yellow_mask):
+        raw_detected = self.detect_final_turn_lane(yellow_mask)
+
+        if raw_detected:
+            self.final_turn_seen_frames += 1
+        else:
+            self.final_turn_seen_frames = 0
+
+        now = rospy.Time.now()
+        detected = self.final_turn_seen_frames >= self.final_turn_confirm_frames
+        cooldown_done = (
+            self.last_final_turn_publish_time == rospy.Time(0) or
+            now - self.last_final_turn_publish_time >= self.final_turn_cooldown)
+
+        msg = Bool()
+        msg.data = False
+
+        if detected and cooldown_done:
+            msg.data = True
+            self.last_final_turn_publish_time = now
+            self.final_turn_seen_frames = 0
+            rospy.logwarn("[detect_lane] final left-turn marker detected")
+
+        self.pub_final_turn_lane.publish(msg)
+
+    def make_parallel_dashed_white_mask(self, image):
+        blurred = cv2.GaussianBlur(image, (5, 5), 0)
+        hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
+
+        lower_white = np.array([
+            self.parallel_dashed_hue_l,
+            self.parallel_dashed_saturation_l,
+            self.parallel_dashed_lightness_l])
+        upper_white = np.array([
+            self.parallel_dashed_hue_h,
+            self.parallel_dashed_saturation_h,
+            self.parallel_dashed_lightness_h])
+        mask = cv2.inRange(hsv, lower_white, upper_white)
+
+        height = mask.shape[0]
+        roi_top = int(np.clip(self.parallel_dashed_roi_top, 0, height - 1))
+        mask[:roi_top, :] = 0
+
+        open_kernel = np.ones((3, 3), np.uint8)
+        close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 7))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
+        return mask
+
+    def is_parallel_dashed_cluster(self, components):
+        if len(components) < self.parallel_dashed_min_components:
+            return False
+
+        ordered = sorted(components, key=lambda component: component['y'])
+        top = min(component['y'] for component in ordered)
+        bottom = max(component['bottom'] for component in ordered)
+        if bottom - top < self.parallel_dashed_min_vertical_span_px:
+            return False
+
+        gaps = []
+        previous_bottom = ordered[0]['bottom']
+        for component in ordered[1:]:
+            gap = component['y'] - previous_bottom
+            if gap >= self.parallel_dashed_min_gap_px:
+                gaps.append(gap)
+            previous_bottom = max(previous_bottom, component['bottom'])
+
+        return len(gaps) >= self.parallel_dashed_min_components - 1
+
+    def detect_parallel_dashed_white_lane(self, image):
+        if not self.parallel_dashed_enabled:
+            return False
+
+        white_mask = self.make_parallel_dashed_white_mask(image)
+        if np.count_nonzero(white_mask) < self.parallel_dashed_min_pixels:
+            return False
+
+        component_count, labels, stats, _ = cv2.connectedComponentsWithStats(white_mask, 8)
+        candidates = []
+
+        for component_index in range(1, component_count):
+            x = stats[component_index, cv2.CC_STAT_LEFT]
+            y = stats[component_index, cv2.CC_STAT_TOP]
+            w = stats[component_index, cv2.CC_STAT_WIDTH]
+            h = stats[component_index, cv2.CC_STAT_HEIGHT]
+            area = stats[component_index, cv2.CC_STAT_AREA]
+
+            if area < self.parallel_dashed_min_area:
+                continue
+            if w < self.parallel_dashed_min_width or h < self.parallel_dashed_min_height:
+                continue
+            if w > self.parallel_dashed_max_width or h > self.parallel_dashed_max_height:
+                continue
+
+            aspect = float(h) / float(max(w, 1))
+            if aspect < self.parallel_dashed_min_aspect:
+                continue
+
+            candidates.append({
+                'x': x,
+                'y': y,
+                'w': w,
+                'h': h,
+                'bottom': y + h,
+                'center_x': x + (w / 2.0),
+                'area': area})
+
+        if len(candidates) < self.parallel_dashed_min_components:
+            return False
+
+        candidates.sort(key=lambda component: component['center_x'])
+        for seed in candidates:
+            cluster = [
+                component for component in candidates
+                if abs(component['center_x'] - seed['center_x']) <= self.parallel_dashed_alignment_px
+            ]
+
+            if not self.is_parallel_dashed_cluster(cluster):
+                continue
+
+            rospy.logwarn_throttle(
+                1.0,
+                "[detect_lane] parallel dashed white candidate components=%d x=%.1f",
+                len(cluster),
+                seed['center_x'])
+            return True
+
+        return False
+
+    def publish_parallel_dashed_white_lane(self, image):
+        raw_detected = self.detect_parallel_dashed_white_lane(image)
+
+        if raw_detected:
+            self.parallel_dashed_seen_frames += 1
+        else:
+            self.parallel_dashed_seen_frames = 0
+
+        now = rospy.Time.now()
+        detected = self.parallel_dashed_seen_frames >= self.parallel_dashed_confirm_frames
+        cooldown_done = (
+            self.last_parallel_dashed_publish_time == rospy.Time(0) or
+            now - self.last_parallel_dashed_publish_time >= self.parallel_dashed_cooldown)
+
+        msg = Bool()
+        msg.data = False
+
+        if detected and cooldown_done:
+            msg.data = True
+            self.last_parallel_dashed_publish_time = now
+            self.parallel_dashed_seen_frames = 0
+            rospy.logwarn("[detect_lane] parallel dashed white lane detected")
+
+        self.pub_parallel_dashed_white_lane.publish(msg)
+
+    def detect_red_rectangle_stop(self, image):
+        if not self.red_rect_enabled:
+            return False
+
+        height, width = image.shape[:2]
+        roi_top = int(np.clip(self.red_rect_roi_top, 0, height - 1))
+        stop_row = int(np.clip(self.red_rect_stop_row, roi_top, height - 1))
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+
+        lower_red_1 = np.array([0, self.red_rect_saturation_l, self.red_rect_lightness_l])
+        upper_red_1 = np.array([12, 255, 255])
+        lower_red_2 = np.array([168, self.red_rect_saturation_l, self.red_rect_lightness_l])
+        upper_red_2 = np.array([179, 255, 255])
+        red_mask = cv2.bitwise_or(
+            cv2.inRange(hsv, lower_red_1, upper_red_1),
+            cv2.inRange(hsv, lower_red_2, upper_red_2))
+
+        red_mask[:roi_top, :] = 0
+        kernel = np.ones((5, 5), np.uint8)
+        red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, kernel)
+        red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, kernel)
+
+        component_count, labels, stats, _ = cv2.connectedComponentsWithStats(red_mask, 8)
+        for component_index in range(1, component_count):
+            x = stats[component_index, cv2.CC_STAT_LEFT]
+            y = stats[component_index, cv2.CC_STAT_TOP]
+            w = stats[component_index, cv2.CC_STAT_WIDTH]
+            h = stats[component_index, cv2.CC_STAT_HEIGHT]
+            area = stats[component_index, cv2.CC_STAT_AREA]
+
+            if area < self.red_rect_min_area:
+                continue
+            if w < self.red_rect_min_width or h < self.red_rect_min_height:
+                continue
+
+            aspect = float(w) / float(max(h, 1))
+            if aspect > self.red_rect_max_aspect or aspect < (1.0 / self.red_rect_max_aspect):
+                continue
+
+            extent = float(area) / float(max(w * h, 1))
+            if extent < self.red_rect_min_extent:
+                continue
+
+            bottom = y + h
+            if bottom < stop_row:
+                continue
+
+            rospy.logwarn_throttle(
+                1.0,
+                "[detect_lane] red rectangle stop: x=%d y=%d w=%d h=%d bottom=%d stop_row=%d",
+                x,
+                y,
+                w,
+                h,
+                bottom,
+                stop_row)
+            return True
+
+        return False
+
+    def publish_red_rectangle_stop(self, image):
+        raw_detected = self.detect_red_rectangle_stop(image)
+
+        if raw_detected:
+            self.red_rect_seen_frames += 1
+        else:
+            self.red_rect_seen_frames = 0
+
+        msg = Bool()
+        msg.data = self.red_rect_seen_frames >= self.red_rect_confirm_frames
+        self.pub_red_stop.publish(msg)
+
+    def cbGetDetectLaneParam(self, config, level):
+        rospy.loginfo("[Detect Lane] Detect Lane Calibration Parameter reconfigured to")
+        rospy.loginfo("hue_white_l : %d", config.hue_white_l)
+        rospy.loginfo("hue_white_h : %d", config.hue_white_h)
+        rospy.loginfo("saturation_white_l : %d", config.saturation_white_l)
+        rospy.loginfo("saturation_white_h : %d", config.saturation_white_h)
+        rospy.loginfo("lightness_white_l : %d", config.lightness_white_l)
+        rospy.loginfo("lightness_white_h : %d", config.lightness_white_h)
+        rospy.loginfo("hue_yellow_l : %d", config.hue_yellow_l)
+        rospy.loginfo("hue_yellow_h : %d", config.hue_yellow_h)
+        rospy.loginfo("saturation_yellow_l : %d", config.saturation_yellow_l)
+        rospy.loginfo("saturation_yellow_h : %d", config.saturation_yellow_h)
+        rospy.loginfo("lightness_yellow_l : %d", config.lightness_yellow_l)
+        rospy.loginfo("lightness_yellow_h : %d", config.lightness_yellow_h)
+
+        self.hue_white_l = config.hue_white_l
+        self.hue_white_h = config.hue_white_h
+        self.saturation_white_l = config.saturation_white_l
+        self.saturation_white_h = config.saturation_white_h
+        self.lightness_white_l = config.lightness_white_l
+        self.lightness_white_h = config.lightness_white_h
+
+        self.hue_yellow_l = config.hue_yellow_l
+        self.hue_yellow_h = config.hue_yellow_h
+        self.saturation_yellow_l = config.saturation_yellow_l
+        self.saturation_yellow_h = config.saturation_yellow_h
+        self.lightness_yellow_l = config.lightness_yellow_l
+        self.lightness_yellow_h = config.lightness_yellow_h
+
+        return config
+
+    def cbFindLane(self, image_msg):
+        # Change the frame rate by yourself. Now, it is set to 1/3 (10fps). 
+        # Unappropriate value of frame rate may cause huge delay on entire recognition process.
+        # This is up to your computer's operating power.
+        if self.counter % 3 != 0:
+            self.counter += 1
+            return
+        else:
+            self.counter = 1
+
+        if self.sub_image_type == "compressed":
+            #converting compressed image to opencv image
+            np_arr = np.frombuffer(image_msg.data, np.uint8)
+            cv_image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        elif self.sub_image_type == "raw":
+            cv_image = self.cvBridge.imgmsg_to_cv2(image_msg, "bgr8")
+
+        # YELLOW-YELLOW TRACK: both lane lines are yellow. We mask yellow once,
+        # then split the mask spatially — left half feeds the "left" tracker,
+        # right half feeds the "right" tracker. The white channel is computed
+        # but ignored for steering. cv_white_lane is replaced with the yellow
+        # mask so the rest of the pipeline can run unchanged.
+        self.publish_red_rectangle_stop(cv_image)
+        white_fraction, _unused_white = self.maskWhiteLane(cv_image)
+        yellow_fraction, full_yellow = self.maskYellowLane(cv_image)
+        raw_yellow = full_yellow.copy()
+        self.publish_final_turn_lane(raw_yellow)
+        full_yellow = self.filter_lane_components(full_yellow)
+        self.publish_perpendicular_lane(full_yellow)
+        self.publish_parallel_dashed_white_lane(cv_image)
+        yellow_fraction = int(np.count_nonzero(full_yellow))
+        fallback_center, fallback_left, fallback_right = self.find_histogram_centers(full_yellow)
+        if fallback_center is None:
+            fallback_center, fallback_left, fallback_right = self.find_near_visible_center(full_yellow)
+
+        # DYNAMIC LEFT/RIGHT SPLIT with EMA smoothing.
+        raw_split = getattr(self, '_split_col', 500)
+        split_candidate = self.find_split_from_two_lanes(full_yellow)
+        if split_candidate is not None:
+            raw_split = split_candidate
+
+        # EMA smoothing: 95% old, 5% new — eliminates frame-to-frame jitter
+        # without losing slow tracking when the lane geometry actually changes.
+        if not hasattr(self, '_split_col'):
+            self._split_col = raw_split
+        else:
+            self._split_col = int(0.95 * self._split_col + 0.05 * raw_split)
+        split_col = self._split_col
+        rospy.loginfo_throttle(2.0, "[detect_lane] split_col=%d", split_col)
+
+        cv_yellow_lane = full_yellow.copy()
+        cv_yellow_lane[:, split_col:] = 0   # left tracker = pixels left of split
+        cv_white_lane = full_yellow.copy()
+        cv_white_lane[:, :split_col] = 0    # right tracker = pixels right of split
+
+        # Publish AFTER splitting so each marker shows only its assigned half.
+        try:
+            if self.pub_image_type == "compressed":
+                self.pub_image_white_lane.publish(self.cvBridge.cv2_to_compressed_imgmsg(cv_yellow_lane, "jpg"))
+                self.pub_image_yellow_lane.publish(self.cvBridge.cv2_to_compressed_imgmsg(cv_white_lane, "jpg"))
+            else:
+                self.pub_image_white_lane.publish(self.cvBridge.cv2_to_imgmsg(cv_yellow_lane, "mono8"))
+                self.pub_image_yellow_lane.publish(self.cvBridge.cv2_to_imgmsg(cv_white_lane, "mono8"))
+        except Exception as e:
+            rospy.logwarn_throttle(5.0, "[detect_lane] marker publish failed: %s", e)
+
+        white_fraction = int(np.count_nonzero(cv_white_lane))
+        yellow_fraction = int(np.count_nonzero(cv_yellow_lane))
+        left_visible = yellow_fraction > self.single_lane_min_pixels
+        right_visible = white_fraction > self.single_lane_min_pixels
+        rospy.loginfo_throttle(1.0, "[detect_lane] left=%d right=%d", yellow_fraction, white_fraction)
+
+        if left_visible:
+            lane_fitx, lane_fit = None, None
+
+            if self.left_fit is not None:
+                try:
+                    lane_fitx, lane_fit = self.fit_from_lines(self.left_fit, cv_yellow_lane)
+                except (TypeError, ValueError, np.linalg.LinAlgError) as e:
+                    rospy.logwarn_throttle(2.0, "[detect_lane] left fit_from_lines failed: %s", e)
+
+            if lane_fit is None:
+                lane_fitx, lane_fit = self.sliding_windown(cv_yellow_lane, 'left')
+
+            if lane_fit is not None:
+                self.left_fitx, self.left_fit = lane_fitx, lane_fit
+                if hasattr(self, 'mov_avg_left'):
+                    self.mov_avg_left = np.append(self.mov_avg_left, np.array([self.left_fit]), axis=0)
+                else:
+                    self.mov_avg_left = np.array([self.left_fit])
+            else:
+                self.left_fitx = None
+                self.left_fit = None
+                if hasattr(self, 'mov_avg_left'):
+                    del self.mov_avg_left
+                rospy.logwarn_throttle(2.0, "[detect_lane] no usable left lane fit")
+        else:
+            self.left_fitx = None
+            self.left_fit = None
+            if hasattr(self, 'mov_avg_left'):
+                del self.mov_avg_left
+
+        if right_visible:
+            lane_fitx, lane_fit = None, None
+
+            if self.right_fit is not None:
+                try:
+                    lane_fitx, lane_fit = self.fit_from_lines(self.right_fit, cv_white_lane)
+                except (TypeError, ValueError, np.linalg.LinAlgError) as e:
+                    rospy.logwarn_throttle(2.0, "[detect_lane] right fit_from_lines failed: %s", e)
+
+            if lane_fit is None:
+                lane_fitx, lane_fit = self.sliding_windown(cv_white_lane, 'right')
+
+            if lane_fit is not None:
+                self.right_fitx, self.right_fit = lane_fitx, lane_fit
+                if hasattr(self, 'mov_avg_right'):
+                    self.mov_avg_right = np.append(self.mov_avg_right, np.array([self.right_fit]), axis=0)
+                else:
+                    self.mov_avg_right = np.array([self.right_fit])
+            else:
+                self.right_fitx = None
+                self.right_fit = None
+                if hasattr(self, 'mov_avg_right'):
+                    del self.mov_avg_right
+                rospy.logwarn_throttle(2.0, "[detect_lane] no usable right lane fit")
+        else:
+            self.right_fitx = None
+            self.right_fit = None
+            if hasattr(self, 'mov_avg_right'):
+                del self.mov_avg_right
+
+        MOV_AVG_LENGTH = 5
+
+        # Guard each averaging block — mov_avg_left/right may not exist yet if
+        # the corresponding side hasn't had a frame with enough pixels. Without
+        # these guards, the first such frame raises AttributeError, cbFindLane
+        # returns silently, and /detect/lane never publishes.
+        if hasattr(self, 'mov_avg_left') and self.left_fitx is not None:
+            self.left_fit = np.array([np.mean(self.mov_avg_left[::-1][:, 0][0:MOV_AVG_LENGTH]),
+                                np.mean(self.mov_avg_left[::-1][:, 1][0:MOV_AVG_LENGTH]),
+                                np.mean(self.mov_avg_left[::-1][:, 2][0:MOV_AVG_LENGTH])])
+            if self.mov_avg_left.shape[0] > 1000:
+                self.mov_avg_left = self.mov_avg_left[0:MOV_AVG_LENGTH]
+
+        if hasattr(self, 'mov_avg_right') and self.right_fitx is not None:
+            self.right_fit = np.array([np.mean(self.mov_avg_right[::-1][:, 0][0:MOV_AVG_LENGTH]),
+                                np.mean(self.mov_avg_right[::-1][:, 1][0:MOV_AVG_LENGTH]),
+                                np.mean(self.mov_avg_right[::-1][:, 2][0:MOV_AVG_LENGTH])])
+            if self.mov_avg_right.shape[0] > 1000:
+                self.mov_avg_right = self.mov_avg_right[0:MOV_AVG_LENGTH]
+
+        self.make_lane(cv_image, white_fraction, yellow_fraction, fallback_center, fallback_left, fallback_right)
+
+    def maskWhiteLane(self, image):
+        # Convert BGR to HSV
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+
+        Hue_l = self.hue_white_l
+        Hue_h = self.hue_white_h
+        Saturation_l = self.saturation_white_l
+        Saturation_h = self.saturation_white_h
+        Lightness_l = self.lightness_white_l
+        Lightness_h = self.lightness_white_h
+
+        # define range of white color in HSV
+        lower_white = np.array([Hue_l, Saturation_l, Lightness_l])
+        upper_white = np.array([Hue_h, Saturation_h, Lightness_h])
+
+        # Threshold the HSV image to get only white colors
+        mask = cv2.inRange(hsv, lower_white, upper_white)
+
+        # Bitwise-AND mask and original image
+        res = cv2.bitwise_and(image, image, mask = mask)
+
+        fraction_num = np.count_nonzero(mask)
+
+        if self.is_calibration_mode == False:
+            if fraction_num > 35000:
+                if self.lightness_white_l < 250:
+                    self.lightness_white_l += 5
+            elif fraction_num < 5000:
+                if self.lightness_white_l > 50:
+                    self.lightness_white_l -= 5
+
+        how_much_short = 0
+
+        for i in range(0, 600):
+            if np.count_nonzero(mask[i,::]) > 0:
+                how_much_short += 1
+
+        how_much_short = 600 - how_much_short
+
+        if how_much_short > 100:
+            if self.reliability_white_line >= 5:
+                self.reliability_white_line -= 5
+        elif how_much_short <= 100:
+            if self.reliability_white_line <= 99:
+                self.reliability_white_line += 5
+
+        msg_white_line_reliability = UInt8()
+        msg_white_line_reliability.data = self.reliability_white_line
+        self.pub_white_line_reliability.publish(msg_white_line_reliability)
+
+        if self.is_calibration_mode == True:
+            if self.pub_image_type == "compressed":
+                # publishes white lane filtered image in compressed type
+                self.pub_image_white_lane.publish(self.cvBridge.cv2_to_compressed_imgmsg(mask, "jpg"))
+
+            elif self.pub_image_type == "raw":
+                # publishes white lane filtered image in raw type
+                self.pub_image_white_lane.publish(self.cvBridge.cv2_to_imgmsg(mask, "mono8"))
+
+        return fraction_num, mask
+
+    def maskYellowLane(self, image):
+        """Return a robust yellow mask for the physical two-yellow-line track.
+
+        Sunshine/reflection can wash out the yellow line or create bright glare.
+        The original code changed lightness_yellow_l automatically while driving,
+        which made the threshold unstable. Here we keep the configured HSV values
+        fixed, normalize brightness with CLAHE, blur small highlights, and use
+        morphology to remove noise and reconnect broken yellow pixels.
+        """
+        blurred = cv2.GaussianBlur(image, (5, 5), 0)
+        hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
+
+        # Normalize only V channel so shadows/sun patches are less harmful.
+        h, s, v = cv2.split(hsv)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        v = clahe.apply(v)
+        hsv = cv2.merge((h, s, v))
+
+        Hue_l = self.hue_yellow_l
+        Hue_h = self.hue_yellow_h
+        Saturation_l = self.saturation_yellow_l
+        Saturation_h = self.saturation_yellow_h
+        Lightness_l = self.lightness_yellow_l
+        Lightness_h = self.lightness_yellow_h
+
+        lower_yellow = np.array([Hue_l, Saturation_l, Lightness_l])
+        upper_yellow = np.array([Hue_h, Saturation_h, Lightness_h])
+        mask = cv2.inRange(hsv, lower_yellow, upper_yellow)
+
+        # Remove tiny glare/noise blobs, then close gaps in the lane line.
+        kernel = np.ones((5, 5), np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+        fraction_num = np.count_nonzero(mask)
+
+        # Do NOT auto-change lightness_yellow_l in action mode. Fixed HSV values
+        # are easier to tune/reproduce and do not drift when sunshine enters.
+        how_much_short = 0
+        for i in range(0, min(600, mask.shape[0])):
+            if np.count_nonzero(mask[i, :]) > 0:
+                how_much_short += 1
+
+        how_much_short = min(600, mask.shape[0]) - how_much_short
+
+        if how_much_short > 100:
+            if self.reliability_yellow_line >= 5:
+                self.reliability_yellow_line -= 5
+        elif how_much_short <= 100:
+            if self.reliability_yellow_line <= 99:
+                self.reliability_yellow_line += 5
+
+        msg_yellow_line_reliability = UInt8()
+        msg_yellow_line_reliability.data = self.reliability_yellow_line
+        self.pub_yellow_line_reliability.publish(msg_yellow_line_reliability)
+
+        if self.is_calibration_mode == True:
+            if self.pub_image_type == "compressed":
+                self.pub_image_yellow_lane.publish(self.cvBridge.cv2_to_compressed_imgmsg(mask, "jpg"))
+            elif self.pub_image_type == "raw":
+                self.pub_image_yellow_lane.publish(self.cvBridge.cv2_to_imgmsg(mask, "mono8"))
+
+        return fraction_num, mask
+
+    def fit_from_lines(self, lane_fit, image):
+        if lane_fit is None:
+            raise ValueError("previous lane fit is not available")
+
+        nonzero = image.nonzero()
+        nonzeroy = np.array(nonzero[0])
+        nonzerox = np.array(nonzero[1])
+        margin = 100
+        lane_inds = ((nonzerox > (lane_fit[0] * (nonzeroy ** 2) + lane_fit[1] * nonzeroy + lane_fit[2] - margin)) & (
+        nonzerox < (lane_fit[0] * (nonzeroy ** 2) + lane_fit[1] * nonzeroy + lane_fit[2] + margin)))
+
+        # Again, extract line pixel positions
+        x = nonzerox[lane_inds]
+        y = nonzeroy[lane_inds]
+
+        if len(x) < 3 or len(y) < 3:
+            raise ValueError("not enough pixels near previous lane fit")
+
+        # Fit a second order polynomial to each
+        lane_fit = np.polyfit(y, x, 2)
+
+        # Generate x and y values for plotting
+        ploty = np.linspace(0, image.shape[0] - 1, image.shape[0])
+        lane_fitx = lane_fit[0] * ploty ** 2 + lane_fit[1] * ploty + lane_fit[2]
+            
+        return lane_fitx, lane_fit
+
+    def sliding_windown(self, img_w, left_or_right):
+        histogram = np.sum(img_w[int(img_w.shape[0] / 2):, :], axis=0)
+
+        if np.count_nonzero(histogram) == 0 or np.max(histogram) < self.min_peak_pixels:
+            rospy.logwarn_throttle(2.0, "[detect_lane] no %s histogram peak", left_or_right)
+            return None, None
+
+        # Create an output image to draw on and visualize the result
+        out_img = np.dstack((img_w, img_w, img_w)) * 255
+
+        # The image is already split into left/right lane masks before this
+        # function is called. During tight curves either mask can move across the
+        # fixed x=500 image midpoint, so search the active split mask itself.
+        lane_base = int(np.argmax(histogram))
+
+        # Choose the number of sliding windows
+        nwindows = 20
+
+        # Set height of windows
+        window_height = int(img_w.shape[0] / nwindows)
+
+        # Identify the x and y positions of all nonzero pixels in the image
+        nonzero = img_w.nonzero()
+        nonzeroy = np.array(nonzero[0])
+        nonzerox = np.array(nonzero[1])
+
+        # Current positions to be updated for each window
+        x_current = lane_base
+
+        # Set the width of the windows +/- margin
+        margin = 50
+
+        # Set minimum number of pixels found to recenter window
+        minpix = 50
+
+        # Create empty lists to receive lane pixel indices
+        lane_inds = []
+
+        # Step through the windows one by one
+        for window in range(nwindows):
+            # Identify window boundaries in x and y
+            win_y_low = img_w.shape[0] - (window + 1) * window_height
+            win_y_high = img_w.shape[0] - window * window_height
+            win_x_low = x_current - margin
+            win_x_high = x_current + margin
+
+            # Draw the windows on the visualization image
+            cv2.rectangle(out_img, (win_x_low, win_y_low), (win_x_high, win_y_high), (0, 255, 0), 2)
+
+            # Identify the nonzero pixels in x and y within the window
+            good_lane_inds = ((nonzeroy >= win_y_low) & (nonzeroy < win_y_high) & (nonzerox >= win_x_low) & (
+                nonzerox < win_x_high)).nonzero()[0]
+
+            # Append these indices to the lists
+            lane_inds.append(good_lane_inds)
+
+            # If you found > minpix pixels, recenter next window on their mean position
+            if len(good_lane_inds) > minpix:
+                x_current = int(np.mean(nonzerox[good_lane_inds]))
+
+        # Concatenate the arrays of indices
+        lane_inds = np.concatenate(lane_inds)
+
+        # Extract line pixel positions
+        x = nonzerox[lane_inds]
+        y = nonzeroy[lane_inds]
+
+        if len(x) < 3 or len(y) < 3:
+            rospy.logwarn_throttle(2.0, "[detect_lane] sliding window found too few %s pixels", left_or_right)
+            return None, None
+
+        # Fit a second order polynomial to each
+        try:
+            lane_fit = np.polyfit(y, x, 2)
+            self.lane_fit_bef = lane_fit
+        except (TypeError, ValueError, np.linalg.LinAlgError) as e:
+            rospy.logwarn_throttle(2.0, "[detect_lane] sliding window polyfit failed: %s", e)
+            return None, None
+
+        # Generate x and y values for plotting
+        ploty = np.linspace(0, img_w.shape[0] - 1, img_w.shape[0])
+        lane_fitx = lane_fit[0] * ploty ** 2 + lane_fit[1] * ploty + lane_fit[2]
+
+        return lane_fitx, lane_fit
+
+    def stabilize_center(self, centerx, lookahead, is_single_lane, single_lane_side=None):
+        raw_center = float(centerx.item(lookahead))
+
+        if not np.isfinite(raw_center):
+            return None, centerx
+
+        if self.last_published_center is None:
+            self.last_published_center = raw_center
+            return raw_center, centerx
+
+        delta = raw_center - self.last_published_center
+        jump_limit = self.single_lane_max_jump if is_single_lane else self.max_center_jump
+
+        if is_single_lane and abs(delta) > self.single_lane_reject_jump:
+            stable_center = self.last_published_center
+            rospy.logwarn_throttle(
+                1.0,
+                "[detect_lane] rejected single-line center jump: raw=%.1f last=%.1f",
+                raw_center,
+                self.last_published_center)
+        else:
+            stable_center = self.last_published_center + np.clip(delta, -jump_limit, jump_limit)
+
+            if abs(delta) > jump_limit:
+                rospy.logwarn_throttle(
+                    1.0,
+                    "[detect_lane] limited center jump: raw=%.1f stable=%.1f",
+                    raw_center,
+                    stable_center)
+
+        if single_lane_side == 'left':
+            stable_center = max(stable_center, raw_center)
+        elif single_lane_side == 'right':
+            stable_center = min(stable_center, raw_center)
+
+        self.last_published_center = stable_center
+        return stable_center, np.add(centerx, stable_center - raw_center)
+
+    def make_lane(self, cv_image, white_fraction, yellow_fraction, fallback_center=None,
+                  fallback_left=False, fallback_right=False):
+        # Create an image to draw the lines on
+        warp_zero = np.zeros((cv_image.shape[0], cv_image.shape[1], 1), dtype=np.uint8)
+
+        color_warp = np.dstack((warp_zero, warp_zero, warp_zero))
+        color_warp_lines = np.dstack((warp_zero, warp_zero, warp_zero))
+
+        ploty = np.linspace(0, cv_image.shape[0] - 1, cv_image.shape[0])
+        centerx = None  # guard against UnboundLocalError when no branch sets it
+        anchored_lane_side = None
+        have_left = self.left_fitx is not None and yellow_fraction > self.single_lane_min_pixels
+        have_right = self.right_fitx is not None and white_fraction > self.single_lane_min_pixels
+
+        if have_left:
+            pts_left = np.array([np.flipud(np.transpose(np.vstack([self.left_fitx, ploty])))])
+            cv2.polylines(color_warp_lines, np.int_([pts_left]), isClosed=False, color=(0, 0, 255), thickness=25)
+
+        if have_right:
+            pts_right = np.array([np.transpose(np.vstack([self.right_fitx, ploty]))])
+            cv2.polylines(color_warp_lines, np.int_([pts_right]), isClosed=False, color=(255, 255, 0), thickness=25)
+        
+        self.is_center_x_exist = True
+
+        if have_left and have_right:
+            pts = np.hstack((pts_left, pts_right))
+            cv2.fillPoly(color_warp, np.int_([pts]), (0, 255, 0))
+
+        # Prefer the local scan-band center for steering. Polynomial fits are
+        # useful for visualization, but on the screencast they latch onto far
+        # crossing lines and make the center jump.
+        if fallback_center is not None:
+            if fallback_left and fallback_right:
+                self.last_single_lane_side = None
+            elif fallback_left:
+                self.last_single_lane_side = 'left'
+            elif fallback_right:
+                self.last_single_lane_side = 'right'
+
+            centerx = np.full_like(ploty, fallback_center, dtype=np.float64)
+            rospy.logwarn_throttle(
+                2.0,
+                "[detect_lane] using local center: center=%.1f left=%s right=%s",
+                fallback_center,
+                fallback_left,
+                fallback_right)
+        # If the local band cannot see enough pixels, fall back to fitted lines.
+        elif have_left and have_right:
+            if self.lane_anchor_side == "right":
+                anchored_lane_side = "right"
+                self.last_single_lane_side = "right"
+                centerx = np.subtract(self.right_fitx, self.single_lane_center_offset_px)
+            else:
+                anchored_lane_side = "left"
+                self.last_single_lane_side = "left"
+                centerx = np.add(self.left_fitx, self.single_lane_center_offset_px)
+
+            rospy.logwarn_throttle(
+                2.0,
+                "[detect_lane] anchoring to %s lane with %.1f px center offset",
+                anchored_lane_side,
+                self.single_lane_center_offset_px)
+        elif have_left:
+            if (self.require_anchor_lane and self.lane_anchor_side != "left" and
+                    not self.allow_opposite_lane_fallback):
+                self.last_single_lane_side = None
+                self.is_center_x_exist = False
+                rospy.logwarn_throttle(
+                    1.0,
+                    "[detect_lane] left lane visible but %s anchor required; not publishing",
+                    self.lane_anchor_side)
+            else:
+                self.last_single_lane_side = 'left'
+                centerx = np.add(self.left_fitx, self.single_lane_center_offset_px)
+                if self.lane_anchor_side == "left":
+                    rospy.logwarn_throttle(
+                        2.0,
+                        "[detect_lane] following left lane with %.1f px center offset",
+                        self.single_lane_center_offset_px)
+                else:
+                    rospy.logwarn_throttle(
+                        1.0,
+                        "[detect_lane] using left-only fallback with %.1f px center offset",
+                        self.single_lane_center_offset_px)
+        elif have_right:
+            if (self.require_anchor_lane and self.lane_anchor_side != "right" and
+                    not self.allow_opposite_lane_fallback):
+                self.last_single_lane_side = None
+                self.is_center_x_exist = False
+                rospy.logwarn_throttle(
+                    1.0,
+                    "[detect_lane] right lane visible but %s anchor required; not publishing",
+                    self.lane_anchor_side)
+            else:
+                self.last_single_lane_side = 'right'
+                centerx = np.subtract(self.right_fitx, self.single_lane_center_offset_px)
+                if self.lane_anchor_side == "right":
+                    rospy.logwarn_throttle(
+                        2.0,
+                        "[detect_lane] following right lane with %.1f px center offset",
+                        self.single_lane_center_offset_px)
+                else:
+                    rospy.logwarn_throttle(
+                        1.0,
+                        "[detect_lane] using right-only fallback with %.1f px center offset",
+                        self.single_lane_center_offset_px)
+        else:
+            self.last_single_lane_side = None
+            self.is_center_x_exist = False
+            rospy.logwarn_throttle(2.0, "[detect_lane] no lane visible — not publishing")
+
+        lookahead = int(max(0, min(self.lookahead_row, cv_image.shape[0] - 1)))
+        if fallback_center is not None:
+            is_single_lane = fallback_left != fallback_right
+        else:
+            is_single_lane = have_left != have_right or anchored_lane_side is not None
+        single_lane_side = None
+
+        if is_single_lane:
+            if fallback_left != fallback_right:
+                single_lane_side = 'left' if fallback_left else 'right'
+            elif anchored_lane_side is not None:
+                single_lane_side = anchored_lane_side
+            elif have_left != have_right:
+                single_lane_side = 'left' if have_left else 'right'
+
+        stable_center = None
+
+        if self.is_center_x_exist == True and centerx is not None:
+            stable_center, centerx = self.stabilize_center(
+                centerx, lookahead, is_single_lane, single_lane_side)
+
+            if stable_center is not None:
+                pts_center = np.array([np.transpose(np.vstack([centerx, ploty]))])
+                cv2.polylines(color_warp_lines, np.int_([pts_center]), isClosed=False, color=(0, 255, 255), thickness=12)
+
+        # Combine the result with the original image
+        final = cv2.addWeighted(cv_image, 1, color_warp, 0.2, 0)
+        final = cv2.addWeighted(final, 1, color_warp_lines, 1, 0)
+
+        if self.pub_image_type == "compressed":
+            if self.is_center_x_exist == True and stable_center is not None:
+                # publishes lane center
+                msg_desired_center = Float64()
+                msg_desired_center.data = stable_center
+                self.safe_publish(self.pub_lane, msg_desired_center, "/detect/lane")
+
+            self.safe_publish(
+                self.pub_image_lane,
+                self.cvBridge.cv2_to_compressed_imgmsg(final, "jpg"),
+                "/detect/image_output/compressed")
+
+        elif self.pub_image_type == "raw":
+            if self.is_center_x_exist == True and stable_center is not None:
+                # publishes lane center
+                msg_desired_center = Float64()
+                msg_desired_center.data = stable_center
+                self.safe_publish(self.pub_lane, msg_desired_center, "/detect/lane")
+
+            self.safe_publish(
+                self.pub_image_lane,
+                self.cvBridge.cv2_to_imgmsg(final, "bgr8"),
+                "/detect/image_output")
+
+    def main(self):
+        rospy.spin()
+
+if __name__ == '__main__':
+    rospy.init_node('detect_lane')
+    node = DetectLane()
+    node.main()

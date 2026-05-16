@@ -1,0 +1,96 @@
+<launch>
+  <!-- launch detect_lane.launch before this file -->
+
+  <!-- Safe defaults for physical track; can be overridden from roslaunch. -->
+  <arg name="speed_hard_cap" default="0.220"/>
+  <arg name="max_vel" default="0.220"/>
+  <arg name="ang_clamp" default="2.50"/>
+  <arg name="min_ang_vel" default="0.45"/>
+  <arg name="min_turn_error" default="85.0"/>
+  <arg name="turn_slow_error" default="45.0"/>
+  <arg name="pre_turn_slow_error" default="25.0"/>
+  <arg name="pre_turn_max_vel" default="0.120"/>
+  <arg name="lane_push_error" default="170.0"/>
+  <arg name="lane_push_min_ang_vel" default="0.75"/>
+  <arg name="center_deadband" default="32.0"/>
+  <arg name="d_error_clamp" default="120.0"/>
+  <arg name="lane_center" default="500.0"/>
+  <arg name="kp" default="0.0048"/>
+  <arg name="kd" default="0.00115"/>
+  <arg name="kcurve" default="0.300"/>
+  <arg name="ang_smooth" default="0.55"/>
+  <arg name="lost_timeout" default="0.6"/>
+  <arg name="lost_keep_time" default="2.0"/>
+  <arg name="lost_keep_decay" default="0.7"/>
+  <arg name="lost_keep_ang_vel" default="0.55"/>
+  <arg name="search_ang_vel" default="0.42"/>
+  <arg name="search_lin_vel" default="0.100"/>
+  <arg name="lost_fast_after_count" default="3"/>
+  <arg name="final_turn_arm_time" default="6.0"/>
+  <arg name="final_turn_left_time" default="0.53"/>
+  <arg name="final_turn_left_ang_vel" default="2.40"/>
+  <arg name="final_turn_left_lin_vel" default="0.0"/>
+  <arg name="final_turn_cooldown" default="4.0"/>
+  <arg name="use_perpendicular_override" default="false"/>
+  <arg name="perpendicular_hold_time" default="0.0"/>
+  <arg name="perpendicular_straight_time" default="0.8"/>
+  <arg name="lane_ignore_time" default="5.0"/>
+  <arg name="perpendicular_cooldown" default="4.0"/>
+  <arg name="ignore_straight_vel" default="0.220"/>
+  <arg name="parallel_dashed_watch_time" default="10.0"/>
+  <arg name="parallel_dashed_forward_time" default="15.0"/>
+  <arg name="parallel_dashed_cooldown" default="8.0"/>
+  <arg name="red_stop_approach_time" default="1.0"/>
+  <arg name="red_stop_latch" default="true"/>
+  <arg name="red_stop_hold_time" default="6.0"/>
+
+  <node pkg="turtlebot3_autorace_driving" type="control_lane" name="control_lane" output="screen">
+    <param name="speed_hard_cap" value="$(arg speed_hard_cap)"/>
+    <param name="max_vel" value="$(arg max_vel)"/>
+    <param name="ang_clamp" value="$(arg ang_clamp)"/>
+    <param name="min_ang_vel" value="$(arg min_ang_vel)"/>
+    <param name="min_turn_error" value="$(arg min_turn_error)"/>
+    <param name="turn_slow_error" value="$(arg turn_slow_error)"/>
+    <param name="pre_turn_slow_error" value="$(arg pre_turn_slow_error)"/>
+    <param name="pre_turn_max_vel" value="$(arg pre_turn_max_vel)"/>
+    <param name="lane_push_error" value="$(arg lane_push_error)"/>
+    <param name="lane_push_min_ang_vel" value="$(arg lane_push_min_ang_vel)"/>
+    <param name="center_deadband" value="$(arg center_deadband)"/>
+    <param name="d_error_clamp" value="$(arg d_error_clamp)"/>
+    <param name="lane_center" value="$(arg lane_center)"/>
+    <param name="kp" value="$(arg kp)"/>
+    <param name="kd" value="$(arg kd)"/>
+    <param name="kcurve" value="$(arg kcurve)"/>
+    <param name="ang_smooth" value="$(arg ang_smooth)"/>
+    <param name="lost_timeout" value="$(arg lost_timeout)"/>
+    <param name="lost_keep_time" value="$(arg lost_keep_time)"/>
+    <param name="lost_keep_decay" value="$(arg lost_keep_decay)"/>
+    <param name="lost_keep_ang_vel" value="$(arg lost_keep_ang_vel)"/>
+    <param name="search_ang_vel" value="$(arg search_ang_vel)"/>
+    <param name="search_lin_vel" value="$(arg search_lin_vel)"/>
+    <param name="lost_fast_after_count" value="$(arg lost_fast_after_count)"/>
+    <param name="final_turn_arm_time" value="$(arg final_turn_arm_time)"/>
+    <param name="final_turn_left_time" value="$(arg final_turn_left_time)"/>
+    <param name="final_turn_left_ang_vel" value="$(arg final_turn_left_ang_vel)"/>
+    <param name="final_turn_left_lin_vel" value="$(arg final_turn_left_lin_vel)"/>
+    <param name="final_turn_cooldown" value="$(arg final_turn_cooldown)"/>
+    <param name="use_perpendicular_override" value="$(arg use_perpendicular_override)"/>
+    <param name="perpendicular_hold_time" value="$(arg perpendicular_hold_time)"/>
+    <param name="perpendicular_straight_time" value="$(arg perpendicular_straight_time)"/>
+    <param name="lane_ignore_time" value="$(arg lane_ignore_time)"/>
+    <param name="perpendicular_cooldown" value="$(arg perpendicular_cooldown)"/>
+    <param name="ignore_straight_vel" value="$(arg ignore_straight_vel)"/>
+    <param name="parallel_dashed_watch_time" value="$(arg parallel_dashed_watch_time)"/>
+    <param name="parallel_dashed_forward_time" value="$(arg parallel_dashed_forward_time)"/>
+    <param name="parallel_dashed_cooldown" value="$(arg parallel_dashed_cooldown)"/>
+    <param name="red_stop_approach_time" value="$(arg red_stop_approach_time)"/>
+    <param name="red_stop_latch" value="$(arg red_stop_latch)"/>
+    <param name="red_stop_hold_time" value="$(arg red_stop_hold_time)"/>
+    <remap from="/control/lane" to="/detect/lane" />
+    <remap from="/control/perpendicular_lane" to="/detect/perpendicular_lane" />
+    <remap from="/control/final_turn_lane" to="/detect/final_turn_lane" />
+    <remap from="/control/parallel_dashed_white_lane" to="/detect/parallel_dashed_white_lane" />
+    <remap from="/control/red_stop" to="/detect/red_stop" />
+    <remap from="/control/cmd_vel" to="/cmd_vel" />
+  </node>
+</launch>
